@@ -19,7 +19,7 @@ Chat history · Contacts · Sessions · Favorites · Statistics · Export
 ## ✨ Highlights
 
 - **🚀 Zero-config install** — `npm install -g` and you're done, no Python needed
-- **📦 11 commands** — sessions, history, search, contacts, members, stats, export, favorites, unread, new-messages, init
+- **📦 12 commands** — sessions, history, search, contacts, members, stats, export, favorites, unread, new-messages, init, shards
 - **🤖 AI-first** — JSON output by default, designed for LLM agent tool calls
 - **🔒 Fully local** — on-the-fly SQLCipher decryption, data never leaves your machine
 - **📊 Rich analytics** — top senders, message type breakdown, 24-hour activity charts
@@ -208,6 +208,20 @@ wechat-cli new-messages --format text
 ---
 
 ## 📖 Command Reference
+
+### `shards` — Message shard inventory
+
+```bash
+wechat-cli shards                       # Refresh and report numeric IDs as JSON
+wechat-cli shards --check --format text # Check selected message table schemas
+```
+
+Each normal CLI invocation scans the configured account's `message_N.db` files. The registry stores one empty marker per number under `~/.local/state/wechat-cli-shards/`, separated by a digest of the account directory. Discovery still works in memory if the registry is unwritable. Business account shards and temporary files are excluded from the numbered inventory.
+
+- `registered` contains all observed IDs, `present` contains IDs found on this scan, and `absent` lists previously registered IDs missing from disk.
+- `listed` contains files selected by the current reader. `unlisted` covers files present on disk but excluded from queries. Registration grants no read access. When the configured reader supplies a newly available shard, the next invocation includes it automatically.
+- `--check` checks only selected reader snapshots. An ID appears in `readable` when at least one message table has the required columns. This cannot establish completeness for a conversation.
+- History, search, statistics and export commands warn on stderr if coverage is incomplete. Existing JSON, JSONL and text output on stdout is preserved.
 
 ### `sessions` — Recent Chats
 

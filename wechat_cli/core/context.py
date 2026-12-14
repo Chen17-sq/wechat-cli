@@ -6,6 +6,7 @@ import os
 
 from .config import load_config, STATE_DIR
 from .db_cache import DBCache
+from .shards import discover
 from .key_utils import strip_key_metadata
 from .messages import find_msg_db_keys
 
@@ -31,7 +32,8 @@ class AppContext:
         self.cache = DBCache(self.all_keys, self.db_dir)
         atexit.register(self.cache.cleanup)
 
-        self.msg_db_keys = find_msg_db_keys(self.all_keys)
+        self.message_shards = discover(self.db_dir, find_msg_db_keys(self.all_keys))
+        self.msg_db_keys = self.message_shards.query_paths
 
         # 确保状态目录存在
         os.makedirs(STATE_DIR, exist_ok=True)

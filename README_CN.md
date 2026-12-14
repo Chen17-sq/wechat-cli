@@ -19,7 +19,7 @@
 ## ✨ 功能亮点
 
 - **🚀 开箱即用** — `npm install -g` 一键安装，无需 Python
-- **📦 11 个命令** — sessions、history、search、contacts、members、stats、export、favorites、unread、new-messages、init
+- **📦 12 个命令** — sessions、history、search、contacts、members、stats、export、favorites、unread、new-messages、init、shards
 - **🤖 AI 优先** — 默认 JSON 输出，专为 LLM Agent 工具调用设计
 - **🔒 全程本地** — SQLCipher 即时解密，数据不出本机
 - **📊 丰富统计** — 发言排行、消息类型分布、24 小时活跃图
@@ -206,6 +206,20 @@ wechat-cli new-messages --format text
 ---
 
 ## 📖 命令一览
+
+### `shards` — 消息分库登记与检查
+
+```bash
+wechat-cli shards                      # 扫描并显示分库编号，默认 JSON
+wechat-cli shards --check --format text # 核对已选分库的消息表结构
+```
+
+普通查询每次启动都会扫描当前账号的 `message_N.db`，在 `~/.local/state/wechat-cli-shards/` 下按账号目录的摘要隔离登记。每个编号只保存一个空标记文件。登记表不可写时仍在内存中扫描。公众号分库和临时文件不计入普通分库。
+
+- `registered` 为曾发现的编号，`present` 为本次发现的编号，`absent` 为本次未找到的已登记编号。
+- `listed` 为读取器本次已选择的编号，`unlisted` 为磁盘上存在但未进入查询的编号。登记不会赋予读取权限。读取器正常提供新库后，下次启动自动纳入查询。
+- `--check` 仅在读取器已选择的快照中检查历史查询所需的表结构。`readable` 表示至少一张消息表的结构符合要求，无法据此保证每段历史完整。
+- 发现缺口时，历史、搜索、统计和导出命令向标准错误流发出提示，保留原有 JSON、JSONL 和文本输出。
 
 ### `sessions` — 最近会话
 

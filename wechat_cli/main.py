@@ -35,6 +35,8 @@ def cli(ctx, config_path):
 
     try:
         ctx.obj = AppContext(config_path)
+        if ctx.invoked_subcommand in ("history", "search", "stats", "export"):
+            warn_partial(ctx.obj.message_shards.report)
     except FileNotFoundError as e:
         click.echo(str(e), err=True)
         sys.exit(1)
@@ -55,6 +57,7 @@ from .commands.export import export
 from .commands.stats import stats
 from .commands.unread import unread
 from .commands.favorites import favorites
+from .commands.shards import shards, warn_partial
 
 cli.add_command(init)
 cli.add_command(sessions)
@@ -67,6 +70,7 @@ cli.add_command(export)
 cli.add_command(stats)
 cli.add_command(unread)
 cli.add_command(favorites)
+cli.add_command(shards)
 
 
 if __name__ == "__main__":
