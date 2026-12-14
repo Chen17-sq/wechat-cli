@@ -5,6 +5,22 @@ import click
 from ..output.formatter import output_json
 
 
+def require_message_table(ctx, chat):
+    if chat["db_path"]:
+        return
+    if chat.get("table_failures"):
+        for failure in chat["table_failures"]:
+            click.echo(f"failure: {failure}", err=True)
+    else:
+        click.echo(f"找不到 {chat['display_name']} 的消息记录", err=True)
+    ctx.exit(1)
+
+
+def warn_failures(failures):
+    if failures:
+        click.echo("failure: 部分消息无法读取，结果可能不完整。", err=True)
+
+
 def warn_partial(report):
     if report["state"] == "unknown":
         click.echo("warning: 无法确认消息分库清单，查询结果可能不完整。", err=True)

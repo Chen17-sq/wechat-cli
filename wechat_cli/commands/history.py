@@ -12,6 +12,7 @@ from ..core.messages import (
     validate_pagination,
 )
 from ..output.formatter import output
+from .shards import require_message_table
 
 
 @click.command("history")
@@ -47,9 +48,7 @@ def history(ctx, chat_name, limit, offset, start_time, end_time, fmt, msg_type, 
     if not chat_ctx:
         click.echo(f"找不到聊天对象: {chat_name}", err=True)
         ctx.exit(1)
-    if not chat_ctx['db_path']:
-        click.echo(f"找不到 {chat_ctx['display_name']} 的消息记录", err=True)
-        ctx.exit(1)
+    require_message_table(ctx, chat_ctx)
 
     names = get_contact_names(app.cache, app.decrypted_dir)
     type_filter = MSG_TYPE_FILTERS[msg_type] if msg_type else None
@@ -88,5 +87,7 @@ def history(ctx, chat_name, limit, offset, start_time, end_time, fmt, msg_type, 
             header += "\n查询失败: " + "；".join(failures)
         if lines:
             output(header + ":\n\n" + "\n".join(lines), 'text')
+        elif failures:
+            output(header, 'text')
         else:
             output(f"{chat_ctx['display_name']} 无消息记录", 'text')

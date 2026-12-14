@@ -9,6 +9,7 @@ from ..core.messages import (
     resolve_chat_context,
 )
 from ..output.formatter import output
+from .shards import require_message_table, warn_failures
 
 
 @click.command("stats")
@@ -38,9 +39,7 @@ def stats(ctx, chat_name, start_time, end_time, fmt):
     if not chat_ctx:
         click.echo(f"找不到聊天对象: {chat_name}", err=True)
         ctx.exit(1)
-    if not chat_ctx['db_path']:
-        click.echo(f"找不到 {chat_ctx['display_name']} 的消息记录", err=True)
-        ctx.exit(1)
+    require_message_table(ctx, chat_ctx)
 
     names = get_contact_names(app.cache, app.decrypted_dir)
     result = collect_chat_stats(
@@ -48,6 +47,7 @@ def stats(ctx, chat_name, start_time, end_time, fmt):
         start_ts=start_ts, end_ts=end_ts,
     )
 
+    warn_failures(result.get('failures'))
     if fmt == 'json':
         output({
             'chat': chat_ctx['display_name'],

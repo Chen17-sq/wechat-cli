@@ -16,6 +16,7 @@ from ..core.messages import (
     _page_ranked_entries,
 )
 from ..output.formatter import output
+from .shards import require_message_table, warn_failures
 
 
 @click.command("search")
@@ -58,9 +59,7 @@ def search(ctx, keyword, chat, start_time, end_time, limit, offset, fmt, msg_typ
         if not chat_ctx:
             click.echo(f"找不到聊天对象: {chat_names[0]}", err=True)
             ctx.exit(1)
-        if not chat_ctx['db_path']:
-            click.echo(f"找不到 {chat_ctx['display_name']} 的消息记录", err=True)
-            ctx.exit(1)
+        require_message_table(ctx, chat_ctx)
         entries, failures = collect_chat_search(
             chat_ctx, names, keyword, app.display_name_fn,
             start_ts=start_ts, end_ts=end_ts, candidate_limit=candidate_limit,
@@ -86,6 +85,8 @@ def search(ctx, keyword, chat, start_time, end_time, limit, offset, fmt, msg_typ
             failures.extend(f)
         if unresolved:
             failures.append("未找到: " + "、".join(unresolved))
+        if missing:
+            failures.append(f"{len(missing)} 个会话未找到可用的消息表")
         scope = f"{len(resolved)} 个聊天对象"
 
     else:
@@ -97,6 +98,7 @@ def search(ctx, keyword, chat, start_time, end_time, limit, offset, fmt, msg_typ
         )
         scope = "全部消息"
 
+    warn_failures(failures)
     paged = _page_ranked_entries(entries, limit, offset)
 
     if fmt == 'json':
@@ -114,6 +116,8 @@ def search(ctx, keyword, chat, start_time, end_time, limit, offset, fmt, msg_typ
         }, 'json')
     else:
         if not paged:
+            if failures:
+                return
             output(f"在 {scope} 中未找到包含 \"{keyword}\" 的消息", 'text')
             return
         header = f"在 {scope} 中搜索 \"{keyword}\" 找到 {len(paged)} 条结果（offset={offset}, limit={limit}）"

@@ -66,7 +66,7 @@ class ShardTests(unittest.TestCase):
             make_snapshot(snapshot, n)
             self.sources[name(n)] = snapshot
 
-    def invoke(self, *args):
+    def invoke(self, *args, expected_exit=0):
         def context(_config_path):
             inventory = self.scan()
             return SimpleNamespace(
@@ -89,10 +89,13 @@ class ShardTests(unittest.TestCase):
                 "wechat_cli.commands.history.get_contact_names",
                 return_value={CONTACT: CONTACT},
             ),
+            patch("wechat_cli.commands.search.get_contact_names", return_value={CONTACT: CONTACT}),
+            patch("wechat_cli.commands.export.get_contact_names", return_value={CONTACT: CONTACT}),
+            patch("wechat_cli.commands.stats.get_contact_names", return_value={CONTACT: CONTACT}),
         ):
             result = self.runner.invoke(cli, list(args))
         self.assertEqual(
-            result.exit_code, 0, (result.stdout, result.stderr, result.exception)
+            result.exit_code, expected_exit, (result.stdout, result.stderr, result.exception)
         )
         return result
 
@@ -151,6 +154,102 @@ class ShardTests(unittest.TestCase):
         self.assertEqual(data["new"], [])
         del self.sources[name(7)]
         self.assertEqual(self.scan().report["unlisted"], [7])
+
+    def test_selected_but_unreadable_is_not_a_clean_empty_history(self):
+        self.add(0, available=True)
+        for n in (6, 7, 8):
+            self.add(n)
+        self.sources[name(6)] = None
+        missing = self.base / "missing.sqlite"
+        self.sources[name(7)] = missing
+        broken = self.base / "broken.sqlite"
+        broken.write_bytes(b"not sqlite")
+        self.sources[name(8)] = broken
+        args = ("history", CONTACT, "--format", "jsonl")
+        mixed = self.invoke(*args)
+        self.assertEqual(json.loads(mixed.stdout)["text"], "body-0")
+        self.assertFalse(missing.exists())
+        self.assertIn("failure:", mixed.stderr)
+        self.assertNotIn(str(self.base), mixed.stderr)
+        self.assertNotIn(CONTACT, mixed.stderr)
+        empty = self.invoke(*args, "--start-time", "2025-01-01")
+        self.assertEqual(empty.stdout, "")
+        self.assertIn("failure:", empty.stderr)
+        report = json.loads(self.invoke("history", CONTACT, "--format", "json").stdout)
+        self.assertEqual(len(report["failures"]), 3)
+        self.assertNotIn(str(self.base), str(report["failures"]))
+        for n in (6, 7, 8):
+            self.add(n, available=True)
+        self.assertEqual(self.invoke(*args).stderr, "")
+
+    def test_wrong_schema_or_invalid_time_never_hides_healthy_data(self):
+        self.add(0, available=True)
+        self.add(6, available=True)
+        self.add(7, available=True)
+        with closing(sqlite3.connect(self.sources[name(6)])) as db, db:
+            db.execute(f"DROP TABLE [{TABLE}]")  # Name2Id alone is not a valid shard.
+        with closing(sqlite3.connect(self.sources[name(7)])) as db, db:
+            db.execute(f"UPDATE [{TABLE}] SET create_time='invalid'")
+        result = self.invoke("history", CONTACT, "--format", "jsonl")
+        self.assertEqual(json.loads(result.stdout)["text"], "body-0")
+        self.assertEqual(result.stderr.count("failure:"), 2)
+        text = self.invoke("history", CONTACT, "--format", "text", "--start-time", "2025-01-01")
+        self.assertIn("查询失败", text.stdout)
+        self.assertNotIn("无消息记录", text.stdout)
+
+    def test_partial_export_stats_and_search(self):
+        self.add(0, available=True)
+        self.add(6)
+        self.sources[name(6)] = self.base / "gone.sqlite"
+        for args in (("export", CONTACT), ("stats", CONTACT), ("search", "body"),
+                     ("search", "body", "--chat", CONTACT)):
+            with self.subTest(command=args):
+                result = self.invoke(*args)
+                self.assertIn("failure:", result.stderr)
+                self.assertNotIn(str(self.base), result.stderr)
+                if args[0] == "export":
+                    self.assertIn("body-0", result.stdout)
+                else:
+                    result_json = json.loads(result.stdout)
+                    self.assertTrue(result_json["failures"])
+                    self.assertEqual(result_json.get("total", result_json.get("count")), 1)
+        self.assertFalse(self.sources[name(6)].exists())
+
+    def test_no_success_when_all_selected_snapshots_are_unavailable(self):
+        self.add(6)
+        self.sources[name(6)] = None
+        for args in (("history", CONTACT, "--format", "jsonl"), ("stats", CONTACT),
+                     ("export", CONTACT), ("search", "body", "--chat", CONTACT)):
+            with self.subTest(command=args):
+                result = self.invoke(*args, expected_exit=1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("failure:", result.stderr)
+                self.assertNotIn(CONTACT, result.stderr)
+
+    def test_other_conversation_and_wal_only_update(self):
+        self.add(0, available=True)
+        self.add(6, available=True)
+        args = ("history", CONTACT, "--format", "jsonl")
+        path = self.sources[name(6)]
+        with closing(sqlite3.connect(path)) as db:
+            db.execute(f"ALTER TABLE [{TABLE}] RENAME TO [Msg_{'a' * 32}]")
+            db.commit()
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            db.execute("PRAGMA wal_autocheckpoint=0").fetchall()
+            main = path.read_bytes()
+            before = self.invoke(*args)
+            self.assertEqual(json.loads(before.stdout)["text"], "body-0")
+            self.assertEqual(before.stderr, "")
+            db.execute(f"ALTER TABLE [Msg_{'a' * 32}] RENAME TO [{TABLE}]")
+            db.commit()
+            self.assertEqual(path.read_bytes(), main)
+            self.assertGreater(Path(str(path) + "-wal").stat().st_size, 0)
+            after = self.invoke(*args)
+            self.assertEqual(after.stderr, "")
+            self.assertEqual(
+                [json.loads(line)["text"] for line in after.stdout.splitlines()],
+                ["body-0", "body-6"],
+            )
 
     def test_no_probe_of_unselected_and_schema_must_match(self):
         for n in (0, 6, 7, 8):

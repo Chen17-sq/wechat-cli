@@ -7,10 +7,12 @@ import sqlite3
 import xml.etree.ElementTree as ET
 from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 
 import zstandard as zstd
 
 from .key_utils import key_path_variants
+from .shards import _has_history_schema
 
 _zstd_dctx = zstd.ZstdDecompressor()
 _XML_UNSAFE_RE = re.compile(r'<!DOCTYPE|<!ENTITY', re.IGNORECASE)
@@ -48,30 +50,48 @@ def _is_safe_msg_table_name(table_name):
     return bool(re.fullmatch(r'Msg_[0-9a-f]{32}', table_name))
 
 
-def _find_msg_tables_for_user(username, msg_db_keys, cache):
+def _open_snapshot(path):
+    # A disappearing snapshot must never be recreated as an empty database.
+    # Keep WAL support for snapshots with committed but uncheckpointed data.
+    uri = Path(path).resolve().as_uri() + "?mode=ro"
+    return sqlite3.connect(uri, uri=True)
+
+
+def _snapshot_failure(rel_key):
+    match = re.fullmatch(r"message/message_([0-9]+)\.db", rel_key.replace("\\", "/"))
+    label = f"消息分库 {match[1]}" if match else "其他消息库"
+    return f"{label} 快照不可用，查询结果可能不完整"
+
+
+def _find_msg_tables_for_user(username, msg_db_keys, cache, failures):
     table_hash = hashlib.md5(username.encode()).hexdigest()
     table_name = f"Msg_{table_hash}"
     if not _is_safe_msg_table_name(table_name):
         return []
     matches = []
     for rel_key in msg_db_keys:
-        path = cache.get(rel_key)
-        if not path:
-            continue
-        conn = sqlite3.connect(path)
         try:
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-                (table_name,)
-            ).fetchone()
-            if not exists:
-                continue
-            max_ct = conn.execute(f"SELECT MAX(create_time) FROM [{table_name}]").fetchone()[0] or 0
+            path = cache.get(rel_key)
+            if not path:
+                raise FileNotFoundError
+            with closing(_open_snapshot(path)) as conn:
+                exists = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                    (table_name,)
+                ).fetchone()
+                if not exists:
+                    if not _has_history_schema(conn):
+                        raise sqlite3.DatabaseError("missing history schema")
+                    continue
+                max_ct = conn.execute(f"SELECT MAX(create_time) FROM [{table_name}]").fetchone()[0]
+                if max_ct is None:
+                    max_ct = 0
+                elif not isinstance(max_ct, int):
+                    raise ValueError("invalid timestamp")
             matches.append({'db_path': path, 'table_name': table_name, 'max_create_time': max_ct})
-        except Exception:
-            pass
-        finally:
-            conn.close()
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            # Keep the other results. Never put a local path or account in a diagnostic.
+            failures.append(_snapshot_failure(rel_key))
     matches.sort(key=lambda x: x['max_create_time'], reverse=True)
     return matches
 
@@ -470,11 +490,13 @@ def resolve_chat_context(chat_name, msg_db_keys, cache, decrypted_dir):
         return None
     names = get_contact_names(cache, decrypted_dir)
     display_name = names.get(username, username)
-    message_tables = _find_msg_tables_for_user(username, msg_db_keys, cache)
+    failures = []
+    message_tables = _find_msg_tables_for_user(username, msg_db_keys, cache, failures)
     if not message_tables:
         return {
             'query': chat_name, 'username': username, 'display_name': display_name,
             'db_path': None, 'table_name': None, 'message_tables': [],
+            'table_failures': failures,
             'is_group': '@chatroom' in username,
         }
     primary = message_tables[0]
@@ -482,6 +504,7 @@ def resolve_chat_context(chat_name, msg_db_keys, cache, decrypted_dir):
         'query': chat_name, 'username': username, 'display_name': display_name,
         'db_path': primary['db_path'], 'table_name': primary['table_name'],
         'message_tables': message_tables, 'is_group': '@chatroom' in username,
+        'table_failures': failures,
     }
 
 
@@ -598,14 +621,14 @@ def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None
     as_records=True：返回结构化 dict 列表（供 jsonl 输出等场景使用）。
     """
     collected = []
-    failures = []
+    failures = list(ctx.get('table_failures', ()))
     candidate_limit = _candidate_page_size(limit, offset)
     batch_size = min(candidate_limit, _HISTORY_QUERY_BATCH_SIZE)
     builder = _build_history_record if as_records else _build_history_line
 
     for table_ctx in _iter_table_contexts(ctx):
         try:
-            with closing(sqlite3.connect(table_ctx['db_path'])) as conn:
+            with closing(_open_snapshot(table_ctx['db_path'])) as conn:
                 id_to_username = _load_name2id_maps(conn)
                 fetch_offset = 0
                 before = len(collected)
@@ -624,7 +647,7 @@ def collect_chat_history(ctx, names, display_name_fn, start_ts=None, end_ts=None
                     if len(rows) < batch_size:
                         break
         except Exception as e:
-            failures.append(f"{table_ctx['db_path']}: {e}")
+            failures.append(f"消息快照查询失败 ({type(e).__name__})")
 
     paged = _page_ranked_entries(collected, limit, offset)
     return [item for _, item in paged], failures
@@ -662,14 +685,14 @@ def _collect_search_entries(conn, contexts, names, keyword, display_name_fn, sta
 
 def collect_chat_search(ctx, names, keyword, display_name_fn, start_ts=None, end_ts=None, candidate_limit=20, msg_type_filter=None):
     collected = []
-    failures = []
+    failures = list(ctx.get('table_failures', ()))
     contexts_by_db = {}
     for table_ctx in _iter_table_contexts(ctx):
         contexts_by_db.setdefault(table_ctx['db_path'], []).append(table_ctx)
 
     for db_path, db_contexts in contexts_by_db.items():
         try:
-            with closing(sqlite3.connect(db_path)) as conn:
+            with closing(_open_snapshot(db_path)) as conn:
                 db_entries, db_failures = _collect_search_entries(
                     conn, db_contexts, names, keyword, display_name_fn,
                     start_ts=start_ts, end_ts=end_ts, candidate_limit=candidate_limit,
@@ -686,11 +709,13 @@ def search_all_messages(msg_db_keys, cache, names, keyword, display_name_fn, sta
     collected = []
     failures = []
     for rel_key in msg_db_keys:
-        path = cache.get(rel_key)
-        if not path:
-            continue
         try:
-            with closing(sqlite3.connect(path)) as conn:
+            path = cache.get(rel_key)
+            if not path:
+                raise FileNotFoundError
+            with closing(_open_snapshot(path)) as conn:
+                if not _has_history_schema(conn):
+                    raise sqlite3.DatabaseError("missing history schema")
                 contexts = _load_search_contexts_from_db(conn, path, names)
                 db_entries, db_failures = _collect_search_entries(
                     conn, contexts, names, keyword, display_name_fn,
@@ -699,8 +724,8 @@ def search_all_messages(msg_db_keys, cache, names, keyword, display_name_fn, sta
                 )
                 collected.extend(db_entries)
                 failures.extend(db_failures)
-        except Exception as e:
-            failures.append(f"{rel_key}: {e}")
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            failures.append(_snapshot_failure(rel_key))
     return collected, failures
 
 
@@ -775,10 +800,11 @@ def collect_chat_stats(ctx, names, display_name_fn, start_ts=None, end_ts=None):
     type_counts = {}
     sender_counts = {}
     hourly_counts = {}
+    failures = list(ctx.get('table_failures', ()))
 
     for table_ctx in _iter_table_contexts(ctx):
         try:
-            with closing(sqlite3.connect(table_ctx['db_path'])) as conn:
+            with closing(_open_snapshot(table_ctx['db_path'])) as conn:
                 id_to_username = _load_name2id_maps(conn)
                 tbl = table_ctx['table_name']
                 if not _is_safe_msg_table_name(tbl):
@@ -819,8 +845,8 @@ def collect_chat_stats(ctx, names, display_name_fn, start_ts=None, end_ts=None):
                 ).fetchall():
                     if h is not None:
                         hourly_counts[h] = hourly_counts.get(h, 0) + cnt
-        except Exception:
-            pass
+        except (OSError, sqlite3.Error, ValueError, RuntimeError):
+            failures.append("部分消息快照无法统计")
 
     top_senders = sorted(sender_counts.items(), key=lambda x: x[1], reverse=True)[:10]
     top_senders = [{'name': display_name_fn(u, names), 'count': c} for u, c in top_senders]
@@ -832,4 +858,5 @@ def collect_chat_stats(ctx, names, display_name_fn, start_ts=None, end_ts=None):
         'type_breakdown': dict(sorted(type_counts.items(), key=lambda x: x[1], reverse=True)),
         'top_senders': top_senders,
         'hourly': hourly,
+        **({'failures': failures} if failures else {}),
     }

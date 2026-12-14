@@ -11,6 +11,7 @@ from ..core.messages import (
     validate_pagination,
 )
 from ..output.formatter import output
+from .shards import require_message_table, warn_failures
 
 
 @click.command("export")
@@ -43,9 +44,7 @@ def export(ctx, chat_name, fmt, output_path, start_time, end_time, limit):
     if not chat_ctx:
         click.echo(f"找不到聊天对象: {chat_name}", err=True)
         ctx.exit(1)
-    if not chat_ctx['db_path']:
-        click.echo(f"找不到 {chat_ctx['display_name']} 的消息记录", err=True)
-        ctx.exit(1)
+    require_message_table(ctx, chat_ctx)
 
     names = get_contact_names(app.cache, app.decrypted_dir)
     lines, failures = collect_chat_history(
@@ -53,7 +52,10 @@ def export(ctx, chat_name, fmt, output_path, start_time, end_time, limit):
         start_ts=start_ts, end_ts=end_ts, limit=limit, offset=0,
     )
 
+    warn_failures(failures)
     if not lines:
+        if failures:
+            ctx.exit(1)
         click.echo(f"{chat_ctx['display_name']} 无消息记录", err=True)
         ctx.exit(0)
 

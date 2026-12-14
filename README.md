@@ -222,6 +222,7 @@ Each normal CLI invocation scans the configured account's `message_N.db` files. 
 - `listed` contains files selected by the current reader. `unlisted` covers files present on disk but excluded from queries. Registration grants no read access. When the configured reader supplies a newly available shard, the next invocation includes it automatically.
 - `--check` checks only selected reader snapshots. An ID appears in `readable` when at least one message table has the required columns. This cannot establish completeness for a conversation.
 - History, search, statistics and export commands warn on stderr if coverage is incomplete. Existing JSON, JSONL and text output on stdout is preserved.
+- When a selected snapshot is missing or invalid, `history --format jsonl` retains available rows and emits `failure:` on stderr. Consumers should retry before advancing their cursor. A valid shard containing only other conversations is allowed. Read-only snapshot queries see committed WAL changes and never create a missing database.
 
 ### `sessions` — Recent Chats
 
